@@ -1,0 +1,137 @@
+name: Build Windows App
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $ver = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $ver = '2.0.0'
+          }
+          echo "app_version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Building YT Converter v$ver"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download static FFmpeg essentials
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'bin/ffmpeg.zip'
+          Expand-Archive -Path 'bin/ffmpeg.zip' -DestinationPath 'bin/ffmpeg_tmp' -Force
+          $ff = Get-ChildItem -Path 'bin/ffmpeg_tmp' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          $fp = Get-ChildItem -Path 'bin/ffmpeg_tmp' -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
+          Copy-Item $ff.FullName 'bin/ffmpeg.exe' -Force
+          Copy-Item $fp.FullName 'bin/ffprobe.exe' -Force
+          Remove-Item 'bin/ffmpeg.zip', 'bin/ffmpeg_tmp' -Recurse -Force
+
+      - name: Build YTConverter.exe
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name "YTConverter" `
+            --icon "assets\app_icon.ico" `
+            --add-data "index.html;." `
+            --add-data "assets;assets" `
+            --add-binary "bin\ffmpeg.exe;." `
+            --add-binary "bin\ffprobe.exe;." `
+            --collect-submodules yt_dlp `
+            --hidden-import uvicorn.logging `
+            --hidden-import uvicorn.loops `
+            --hidden-import uvicorn.loops.auto `
+            --hidden-import uvicorn.protocols `
+            --hidden-import uvicorn.protocols.http `
+            --hidden-import uvicorn.protocols.http.auto `
+            --hidden-import uvicorn.protocols.websockets `
+            --hidden-import uvicorn.protocols.websockets.auto `
+            --hidden-import uvicorn.lifespan `
+            --hidden-import uvicorn.lifespan.on `
+            desktop_app.py
+
+      - name: Build UninstallYTConverter.exe (for portable bundle)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name "UninstallYTConverter" `
+            --icon "assets\app_icon.ico" `
+            --add-data "assets\app_icon.ico;assets" `
+            uninstaller.py
+
+      - name: Ensure Inno Setup 6 is installed and compile YTConverter-Setup.exe
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($c in $candidates) {
+              if (Test-Path $c) { $iscc = $c; break }
+            }
+          }
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Failed to locate Inno Setup compiler (ISCC.exe)."
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.app_version }}" "installer.iss"
+          if (-not (Test-Path "setup_out\YTConverter-Setup.exe")) {
+            throw "Expected setup_out\YTConverter-Setup.exe was not generated."
+          }
+
+      - name: Package Portable Windows ZIP
+        shell: pwsh
+        run: |
+          Copy-Item 'dist/UninstallYTConverter.exe' 'dist/YTConverter/UninstallYTConverter.exe' -Force
+          Compress-Archive -Path 'dist/YTConverter/*' -DestinationPath 'YTConverter-Windows-Portable.zip' -Force
+
+      - name: Upload YTConverter-Setup.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTConverter-Setup-Installer
+          path: setup_out/YTConverter-Setup.exe
+
+      - name: Upload Portable ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTConverter-Windows-Portable
+          path: YTConverter-Windows-Portable.zip
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            setup_out/YTConverter-Setup.exe
+            YTConverter-Windows-Portable.zip
