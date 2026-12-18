@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="external_downloads" path="Download/YTConverter/" />
+    <external-files-path name="app_work" path="work/" />
+    <files-path name="internal_files" path="." />
+</paths>
