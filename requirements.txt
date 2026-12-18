@@ -1,0 +1,6 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+yt-dlp>=2025.1.15
+mutagen>=1.47.0
+pywebview>=5.3.0
+pyinstaller>=6.11.0
