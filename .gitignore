@@ -1,0 +1,23 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller & Inno Setup build outputs
+build/
+dist/
+setup_out/
+*.spec
+
+# Downloaded/bundled ffmpeg binaries (fetched automatically by install_app.bat & GitHub Actions)
+bin/
+
+# Local runtime config, logs, and downloaded media
+downloads/
+*.log
+*.mp3
+*.mp4
+.DS_Store
+Thumbs.db
