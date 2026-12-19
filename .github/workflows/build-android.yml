@@ -40,18 +40,68 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Prepare Release Keystore
+      - name: Prepare & Verify Release Keystore
         working-directory: android/app
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'himproduction' }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'himytconverter' }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || 'himproduction' }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > release-keystore.jks
-            echo "Loaded permanent release keystore from GitHub Secrets."
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is missing. Falling back to a temporary keystore."
-            keytool -genkeypair -v -storetype PKCS12 -keystore release-keystore.jks -storepass himproduction -alias himytconverter -keypass himproduction -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=YT Converter, OU=HIM Production, O=HIM Production, L=Guwahati, ST=Assam, C=IN"
-          fi
+          python3 - <<'PY'
+          import base64, os, re, subprocess, sys
+
+          raw = os.environ.get("KEYSTORE_B64", "")
+          ks_pass = os.environ.get("KS_PASS", "himproduction")
+          ks_alias = os.environ.get("KS_ALIAS", "himytconverter")
+          key_pass = os.environ.get("KEY_PASS", ks_pass)
+
+          if raw:
+              cleaned = raw.replace("\ufeff", "").strip().strip('"').strip("'")
+              cleaned = re.sub(r"\s+", "", cleaned)
+              bad = re.findall(r"[^A-Za-z0-9+/=]", cleaned)
+              print(f"Secret diagnostics -> length={len(cleaned)}, mod4={len(cleaned) % 4}, invalid_chars={len(bad)}")
+
+              if len(cleaned) < 500:
+                  sys.exit("ERROR: ANDROID_KEYSTORE_BASE64 is too short (<500 chars). Paste the ~3700-char Base64 string of release-keystore.jks, not a password.")
+              if bad:
+                  sys.exit(f"ERROR: ANDROID_KEYSTORE_BASE64 contains {len(bad)} non-Base64 character(s). Re-copy using Set-Clipboard.")
+              if len(cleaned) % 4 != 0:
+                  sys.exit("ERROR: ANDROID_KEYSTORE_BASE64 length is not a multiple of 4 (text was cut off during copy/paste).")
+              if key_pass != ks_pass:
+                  print("::warning::ANDROID_KEY_PASSWORD differs from ANDROID_KEYSTORE_PASSWORD. For PKCS12 keystores both must match.")
+
+              data = base64.b64decode(cleaned, validate=True)
+              with open("release-keystore.jks", "wb") as f:
+                  f.write(data)
+              print(f"Decoded release-keystore.jks ({len(data)} bytes). Verifying with keytool...")
+
+              check = subprocess.run(
+                  ["keytool", "-list", "-keystore", "release-keystore.jks", "-storepass", ks_pass, "-alias", ks_alias],
+                  capture_output=True,
+                  text=True,
+              )
+              if check.returncode != 0:
+                  sys.exit(f"ERROR: Keystore decoded, but keytool failed (check ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS):\n{check.stderr or check.stdout}")
+              print(f"Verified permanent keystore and alias '{ks_alias}' successfully!")
+          else:
+              print("::warning::ANDROID_KEYSTORE_BASE64 secret is empty. Falling back to a temporary keystore.")
+              subprocess.run(
+                  [
+                      "keytool", "-genkeypair", "-v",
+                      "-storetype", "PKCS12",
+                      "-keystore", "release-keystore.jks",
+                      "-storepass", "himproduction",
+                      "-alias", "himytconverter",
+                      "-keypass", "himproduction",
+                      "-keyalg", "RSA",
+                      "-keysize", "2048",
+                      "-validity", "10000",
+                      "-dname", "CN=YT Converter, OU=HIM Production, O=HIM Production, L=Guwahati, ST=Assam, C=IN",
+                  ],
+                  check=True,
+              )
+          PY
 
       - name: Build Release APKs (arm64-v8a & armeabi-v7a)
         working-directory: android
