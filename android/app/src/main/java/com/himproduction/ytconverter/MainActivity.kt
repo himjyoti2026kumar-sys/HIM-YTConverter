@@ -11,6 +11,8 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -34,10 +36,15 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var engine: ConversionEngine
+    private val appInstance: YTConverterApp
+        get() = application as YTConverterApp
+    private val engine: ConversionEngine
+        get() = appInstance.engine
+
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var mediaPlayer: MediaPlayer? = null
     private var pendingSharedUrl: String? = null
+    private var pageLoaded = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,35 +53,7 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.parseColor("#121212")
         window.navigationBarColor = Color.parseColor("#121212")
 
-        engine = ConversionEngine(
-            context = applicationContext,
-            onJobUpdate = { jobJson ->
-                pushJsEvent("window.__onJobUpdate", jobJson.toString())
-            },
-            onActiveCountChanged = { activeCount ->
-                runOnUiThread {
-                    if (activeCount > 0) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                }
-            }
-        )
-
-        // Legacy storage permission only needed on Android 7-9 (API <= 28)
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
-                    1001
-                )
-            }
-        }
-
+        requestNeededPermissions()
         pendingSharedUrl = extractShareIntentUrl(intent)
 
         webView = WebView(this).apply {
@@ -89,6 +68,9 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    pageLoaded = true
+                    pushJsEvent("window.__onEngineReady", buildHealthJson())
+                    pushJsEvent("window.__onJobsSync", engine.getJobsArray().toString())
                     pendingSharedUrl?.let { shared ->
                         pushJsEvent("window.__onSharedUrl", JSONObject.quote(shared))
                         pendingSharedUrl = null
@@ -115,12 +97,80 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    override fun onStart() {
+        super.onStart()
+        engine.setListeners(
+            onJobUpdate = { jobJson ->
+                pushJsEvent("window.__onJobUpdate", jobJson.toString())
+            },
+            onActiveCountChanged = { activeCount ->
+                runOnUiThread {
+                    if (activeCount > 0) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+        )
+        appInstance.setEngineStatusListener {
+            pushJsEvent("window.__onEngineReady", buildHealthJson())
+        }
+        // Re-sync live background job progress & history whenever returning to the app
+        if (pageLoaded) {
+            pushJsEvent("window.__onEngineReady", buildHealthJson())
+            pushJsEvent("window.__onJobsSync", engine.getJobsArray().toString())
+            pushJsEvent("window.__onHistorySync", engine.getHistoryArray().toString())
+        }
+    }
+
+    override fun onStop() {
+        // Detach UI callbacks cleanly while DownloadForegroundService keeps working in background!
+        engine.setListeners(null, null)
+        appInstance.setEngineStatusListener(null)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val shared = extractShareIntentUrl(intent)
         if (!shared.isNullOrBlank()) {
-            pushJsEvent("window.__onSharedUrl", JSONObject.quote(shared))
+            if (pageLoaded) {
+                pushJsEvent("window.__onSharedUrl", JSONObject.quote(shared))
+            } else {
+                pendingSharedUrl = shared
+            }
+        }
+    }
+
+    private fun requestNeededPermissions() {
+        val toRequest = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                toRequest.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                toRequest.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+        if (toRequest.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, toRequest.toTypedArray(), 1001)
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            true
         }
     }
 
@@ -132,12 +182,27 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
+    /** Safely pushes JSON into WebView (escapes U+2028/U+2029 line separators) */
     private fun pushJsEvent(fnName: String, jsonLiteral: String) {
+        val safe = jsonLiteral.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         runOnUiThread {
             if (::webView.isInitialized) {
-                webView.evaluateJavascript("$fnName($jsonLiteral);", null)
+                webView.evaluateJavascript("if (typeof $fnName === 'function') { $fnName($safe); }", null)
             }
         }
+    }
+
+    private fun buildHealthJson(): String {
+        val app = appInstance
+        return JSONObject().apply {
+            put("version", "2.1.0")
+            put("engine_ready", app.engineReady)
+            put("ytdlp_updating", app.ytDlpUpdating)
+            put("init_error", app.initError ?: "")
+            put("yt_dlp_version", if (app.engineReady) engine.getYtDlpVersion() else "starting...")
+            put("battery_unrestricted", isIgnoringBatteryOptimizations())
+            put("settings", engine.getSettings())
+        }.toString()
     }
 
     private fun playNativeIntroChime() {
@@ -182,25 +247,15 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
 
         @JavascriptInterface
-        fun getHealth(): String {
-            val app = application as YTConverterApp
-            return JSONObject().apply {
-                put("version", "2.0.0")
-                put("engine_ready", app.engineReady)
-                put("init_error", app.initError ?: "")
-                put("yt_dlp_version", if (app.engineReady) engine.getYtDlpVersion() else "initializing...")
-                put("output_dir", "Downloads/YTConverter")
-                put("settings", engine.getSettings())
-            }.toString()
-        }
+        fun getHealth(): String = buildHealthJson()
 
         @JavascriptInterface
-        fun waitForEngine() {
-            val app = application as YTConverterApp
-            uiScope.launch(Dispatchers.IO) {
-                app.initDeferred.await()
-                pushJsEvent("window.__onEngineReady", getHealth())
-            }
+        fun getJobs(): String = engine.getJobsArray().toString()
+
+        @JavascriptInterface
+        fun clearFinishedJobs() {
+            engine.clearFinishedJobs()
+            pushJsEvent("window.__onJobsSync", engine.getJobsArray().toString())
         }
 
         @JavascriptInterface
@@ -214,31 +269,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getClipboardText(): String {
-            var clipText = ""
-            val latch = java.util.concurrent.CountDownLatch(1)
+        fun requestClipboardPaste() {
             runOnUiThread {
+                var clipText = ""
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val item = cm.primaryClip?.getItemAt(0)
                     clipText = item?.coerceToText(this@MainActivity)?.toString() ?: ""
                 } catch (_: Exception) {
-                } finally {
-                    latch.countDown()
+                }
+                pushJsEvent("window.__onClipboardText", JSONObject.quote(clipText))
+            }
+        }
+
+        @JavascriptInterface
+        fun requestBackgroundPermission() {
+            runOnUiThread {
+                try {
+                    @SuppressLint("BatteryLife")
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                        Toast.makeText(this@MainActivity, "Open Android Battery Settings to allow background activity.", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
-            latch.await()
-            return clipText
         }
 
         @JavascriptInterface
         fun inspectUrl(url: String) {
-            val app = application as YTConverterApp
             uiScope.launch(Dispatchers.IO) {
-                val ready = app.initDeferred.await()
+                val ready = appInstance.initDeferred.await()
                 if (!ready) {
                     val err = JSONObject().put("ok", false)
-                        .put("error", "Engine failed to initialize: ${app.initError ?: "Unknown error"}")
+                        .put("error", "Engine failed to initialize: ${appInstance.initError ?: "Unknown error"}")
                     pushJsEvent("window.__onInspectResult", err.toString())
                     return@launch
                 }
@@ -257,8 +326,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun enqueueJob(payloadJson: String): String {
             return try {
-                val app = application as YTConverterApp
-                if (!app.engineReady) {
+                if (!appInstance.engineReady) {
                     return JSONObject().put("ok", false)
                         .put("error", "Conversion engine is still starting. Try again in a moment.")
                         .toString()
@@ -271,14 +339,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun cancelJob(jobId: String): Boolean {
-            return engine.cancelJob(jobId)
-        }
+        fun cancelJob(jobId: String): Boolean = engine.cancelJob(jobId)
 
         @JavascriptInterface
-        fun getHistory(): String {
-            return engine.getHistoryArray().toString()
-        }
+        fun getHistory(): String = engine.getHistoryArray().toString()
 
         @JavascriptInterface
         fun openFile(jobId: String) {
@@ -318,17 +382,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun deleteFile(jobId: String): Boolean {
-            return engine.deleteHistoryEntry(jobId)
-        }
+        fun deleteFile(jobId: String): Boolean = engine.deleteHistoryEntry(jobId)
 
         @JavascriptInterface
-        fun updateYtDlp() {
-            val app = application as YTConverterApp
+        fun updateYtDlp(preferNightly: Boolean) {
             uiScope.launch(Dispatchers.IO) {
-                app.initDeferred.await()
-                val res = engine.updateYtDlp()
+                appInstance.initDeferred.await()
+                val res = engine.updateYtDlp(preferNightly)
                 pushJsEvent("window.__onYtDlpUpdated", res.toString())
+                pushJsEvent("window.__onEngineReady", buildHealthJson())
             }
         }
     }

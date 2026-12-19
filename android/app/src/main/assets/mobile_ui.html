@@ -114,7 +114,7 @@
 
     /* ========== MOBILE APP SHELL ========== */
     #appShell {
-      padding: 14px 14px 36px;
+      padding: 14px 14px 44px;
       max-width: 640px;
       margin: 0 auto;
       opacity: 0;
@@ -128,7 +128,7 @@
       justify-content: space-between;
       align-items: center;
       gap: 10px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
     .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .brand-logo {
@@ -153,7 +153,7 @@
     }
     .him-tag strong { color: #ff4d54; }
 
-    .save-pill {
+    .status-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -161,12 +161,11 @@
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 9px 12px;
+      padding: 8px 12px;
       margin-bottom: 12px;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       color: var(--muted);
     }
-    .save-pill strong { color: var(--text); }
     .engine-dot {
       display: inline-block;
       width: 8px;
@@ -297,21 +296,32 @@
       color: var(--muted);
       margin-top: 10px;
     }
-    .checkbox-row input { width: 18px; height: 18px; accent-color: var(--accent); }
-    details {
+    .checkbox-row input { width: 18px; height: 18px; accent-color: var(--accent); flex-shrink: 0; }
+
+    .trim-box {
       margin: 12px 0 14px;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 10px 12px;
     }
-    summary { font-size: 0.86rem; color: var(--muted); font-weight: 600; }
+    .trim-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.85rem;
+      color: var(--text);
+    }
+    .trim-toggle small { display: block; color: var(--muted); font-size: 0.74rem; font-weight: 400; }
+    .trim-toggle input { width: 19px; height: 19px; accent-color: var(--accent); flex-shrink: 0; }
     .trim-grid {
-      display: grid;
+      display: none;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
       margin-top: 10px;
     }
+    .trim-grid.open { display: grid; }
 
     .playlist-list {
       max-height: 230px;
@@ -370,7 +380,7 @@
       height: 100%;
       width: 0%;
       background: linear-gradient(90deg, var(--accent), #f97316);
-      transition: width 0.2s ease;
+      transition: width 0.18s linear;
     }
     .bar-fill.done { background: var(--green); }
     .bar-fill.err { background: #ef4444; }
@@ -394,6 +404,27 @@
     .history-name { font-size: 0.85rem; word-break: break-word; }
     .history-actions { display: flex; gap: 6px; }
     .history-actions button { flex: 1; }
+
+    /* Toast feedback */
+    #toast {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translateX(-50%) translateY(20px);
+      background: #1f2937;
+      border: 1px solid #374151;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s ease;
+      z-index: 6000;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+    }
+    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
     /* Modal */
     .modal-backdrop {
@@ -423,10 +454,11 @@
       gap: 12px;
       padding: 11px 0;
       border-bottom: 1px solid var(--border);
-      font-size: 0.88rem;
+      font-size: 0.87rem;
     }
     .setting-row:last-of-type { border-bottom: none; }
-    .setting-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); }
+    .setting-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); flex-shrink: 0; }
+    .setting-sub { font-size: 0.74rem; color: var(--muted); margin-top: 2px; }
     .modal-footer {
       display: flex;
       justify-content: space-between;
@@ -470,9 +502,9 @@
       </div>
     </div>
 
-    <div class="save-pill">
-      <div><span id="engineDot" class="engine-dot"></span><strong>Save to:</strong> Downloads/YTConverter</div>
-      <span id="engineStateTxt">Starting...</span>
+    <div class="status-strip">
+      <div><span id="engineDot" class="engine-dot"></span><span id="engineStateTxt">Starting engine...</span></div>
+      <span>Folder: YTConverter</span>
     </div>
 
     <div class="card">
@@ -509,7 +541,7 @@
         </div>
         <label class="checkbox-row">
           <input id="forceH264" type="checkbox" />
-          <span>Force H.264 / AAC (universal playback; slower on 2K/4K)</span>
+          <span>Force H.264 / AAC (only for old players; slower on phone)</span>
         </label>
       </div>
 
@@ -524,13 +556,20 @@
         </label>
       </div>
 
-      <details>
-        <summary>Optional: Trim / Clip Range</summary>
-        <div class="trim-grid">
-          <input id="startTime" type="text" placeholder="Start (00:15)" />
-          <input id="endTime" type="text" placeholder="End (01:45)" />
+      <!-- Strictly OPTIONAL Trim (off by default = complete YouTube video length) -->
+      <div class="trim-box">
+        <label class="trim-toggle">
+          <div>
+            <strong>Trim Video / Audio (Optional)</strong>
+            <small>Off by default — downloads complete full length</small>
+          </div>
+          <input id="trimEnabled" type="checkbox" />
+        </label>
+        <div id="trimGrid" class="trim-grid">
+          <input id="startTime" type="text" placeholder="Start (e.g. 00:15)" />
+          <input id="endTime" type="text" placeholder="End (e.g. 01:45)" />
         </div>
-      </details>
+      </div>
 
       <button id="convertBtn" class="btn-primary" style="width:100%;" type="button">
         Download &amp; Save
@@ -557,6 +596,7 @@
     <div id="queueCard" class="card" style="display:none;">
       <div class="section-head">
         <h3 class="section-title">Conversion Queue</h3>
+        <button id="clearDoneBtn" class="btn-secondary btn-sm" type="button">Clear Done</button>
       </div>
       <div id="queueList" class="list-col"></div>
     </div>
@@ -564,13 +604,15 @@
     <!-- Saved History -->
     <div id="historyCard" class="card" style="display:none;">
       <div class="section-head">
-        <h3 class="section-title">Saved Files</h3>
+        <h3 class="section-title">Saved Files (YTConverter)</h3>
       </div>
       <div id="historyList" class="list-col"></div>
     </div>
 
-    <div id="statusFoot" class="status-foot">HIM Production · Android App</div>
+    <div id="statusFoot" class="status-foot">HIM Production · Android App v2.1.0</div>
   </div>
+
+  <div id="toast"></div>
 
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal-backdrop">
@@ -586,10 +628,24 @@
       </div>
       <div class="setting-row">
         <div>
-          <div>YouTube Engine (yt-dlp)</div>
-          <div id="ytdlpUpdateStatus" style="font-size:0.76rem; color:var(--muted);">Keep updated for latest YouTube support</div>
+          <div>Auto-update yt-dlp (Nightly)</div>
+          <div class="setting-sub">Keeps YouTube formats working automatically</div>
+        </div>
+        <input id="setAutoUpdate" type="checkbox" checked />
+      </div>
+      <div class="setting-row">
+        <div>
+          <div>Update yt-dlp Now</div>
+          <div id="ytdlpUpdateStatus" class="setting-sub">Pulls latest Nightly build</div>
         </div>
         <button id="updateYtDlpBtn" class="btn-secondary btn-sm" type="button">Update</button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div>Background Battery Access</div>
+          <div id="batteryStatusTxt" class="setting-sub">Prevents phone from pausing background downloads</div>
+        </div>
+        <button id="batteryBtn" class="btn-secondary btn-sm" type="button">Allow</button>
       </div>
       <div class="modal-footer">
         <span id="settingsSavedMsg" style="font-size:0.8rem; color:var(--green);"></span>
@@ -611,10 +667,19 @@
       playlist: null,
       jobs: new Map(),
       splashTimer: null,
-      settings: { intro_animation: true, intro_sound: true },
+      toastTimer: null,
+      settings: { intro_animation: true, intro_sound: true, auto_update_ytdlp: true },
     };
 
     const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
 
     /* ---------- Splash Intro ---------- */
     function dismissSplash() {
@@ -673,15 +738,28 @@
       state.settings = data.settings || state.settings;
       $("setIntroAnim").checked = state.settings.intro_animation !== false;
       $("setIntroSound").checked = state.settings.intro_sound !== false;
+      $("setAutoUpdate").checked = state.settings.auto_update_ytdlp !== false;
+
+      if (data.battery_unrestricted) {
+        $("batteryStatusTxt").textContent = "Unrestricted — background downloads protected";
+        $("batteryBtn").textContent = "Allowed";
+        $("batteryBtn").disabled = true;
+      } else {
+        $("batteryStatusTxt").textContent = "Tap Allow so Android won't pause locked-screen downloads";
+        $("batteryBtn").textContent = "Allow";
+        $("batteryBtn").disabled = false;
+      }
+
       if (data.engine_ready) {
         $("engineDot").classList.add("ok");
-        $("engineStateTxt").textContent = "Ready";
+        $("engineStateTxt").textContent = data.ytdlp_updating ? "Updating yt-dlp..." : "Ready · Background ON";
+        $("ytdlpUpdateStatus").textContent = `Current: yt-dlp ${data.yt_dlp_version}`;
         $("statusFoot").textContent = `HIM Production v${data.version} · yt-dlp ${data.yt_dlp_version} · FFmpeg ready`;
       } else if (data.init_error) {
         $("engineStateTxt").textContent = "Init error";
         showError(`Engine error: ${data.init_error}`);
       } else {
-        $("engineStateTxt").textContent = "Starting...";
+        $("engineStateTxt").textContent = "Starting engine...";
       }
     }
 
@@ -697,6 +775,13 @@
       state.playlistMode = mode;
       $("plTabMp4").classList.toggle("active", mode === "mp4");
       $("plTabMp3").classList.toggle("active", mode === "mp3");
+    }
+
+    function resetTrimControls() {
+      $("trimEnabled").checked = false;
+      $("trimGrid").classList.remove("open");
+      $("startTime").value = "";
+      $("endTime").value = "";
     }
 
     function renderBitrates(bitrates) {
@@ -720,6 +805,28 @@
       applyHealth(data);
     };
 
+    window.__onJobsSync = function(arr) {
+      state.jobs.clear();
+      (arr || []).forEach((j) => {
+        if (j && j.job_id) state.jobs.set(j.job_id, j);
+      });
+      renderQueue();
+    };
+
+    window.__onHistorySync = function(items) {
+      renderHistoryItems(items || []);
+    };
+
+    window.__onClipboardText = function(txt) {
+      const cleaned = (txt || "").trim();
+      if (cleaned) {
+        $("urlInput").value = cleaned;
+        inspectUrl();
+      } else {
+        showError("Clipboard is empty.");
+      }
+    };
+
     window.__onSharedUrl = function(url) {
       if (!url) return;
       $("urlInput").value = url;
@@ -735,6 +842,8 @@
         return;
       }
       const data = res.data;
+      resetTrimControls();
+
       if (data.type === "playlist") {
         state.playlist = data;
         $("playlistTitle").textContent = `${data.title} (${data.count} videos)`;
@@ -795,8 +904,9 @@
       $("updateYtDlpBtn").disabled = false;
       $("updateYtDlpBtn").textContent = "Update";
       if (res && res.ok) {
-        $("ytdlpUpdateStatus").textContent = `Updated (${res.status}) · v${res.version}`;
-        if (bridge) applyHealth(JSON.parse(bridge.getHealth()));
+        const msg = `${res.channel || "NIGHTLY"}: ${res.status} · v${res.version}`;
+        $("ytdlpUpdateStatus").textContent = msg;
+        showToast(`yt-dlp updated (${res.version})`);
       } else {
         $("ytdlpUpdateStatus").textContent = `Update failed: ${(res && res.error) || "Network error"}`;
       }
@@ -824,19 +934,22 @@
     }
 
     function enqueueJob(payload) {
-      if (!bridge) return;
+      if (!bridge) return false;
       const raw = bridge.enqueueJob(JSON.stringify(payload));
       const res = JSON.parse(raw);
       if (!res.ok) {
         showError(res.error || "Could not start conversion.");
+        return false;
       }
+      return true;
     }
 
     function startSingleConvert() {
       if (!state.video) return;
       showError("");
       const selectedRes = JSON.parse($("resSelect").value);
-      enqueueJob({
+      const trimOn = $("trimEnabled").checked;
+      const payload = {
         url: state.video.url || $("urlInput").value.trim(),
         title: state.video.title,
         mode: state.mode,
@@ -845,9 +958,18 @@
         bitrate: state.bitrate,
         embed_thumbnail: $("embedThumb").checked,
         force_h264: $("forceH264").checked,
-        start_time: $("startTime").value.trim() || null,
-        end_time: $("endTime").value.trim() || null,
-      });
+        trim_enabled: trimOn,
+      };
+      if (trimOn) {
+        const s = $("startTime").value.trim();
+        const e = $("endTime").value.trim();
+        if (s) payload.start_time = s;
+        if (e) payload.end_time = e;
+      }
+      if (enqueueJob(payload)) {
+        showToast("Download started (runs in background)");
+        $("queueCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     }
 
     function queueSelectedPlaylist() {
@@ -855,10 +977,11 @@
       showError("");
       const checks = $("playlistList").querySelectorAll("input[type='checkbox']:checked");
       if (!checks.length) return showError("Select at least one video.");
+      let queued = 0;
       checks.forEach((cb) => {
         const entry = state.playlist.entries[Number(cb.dataset.index)];
         if (!entry) return;
-        enqueueJob({
+        if (enqueueJob({
           url: entry.url,
           title: entry.title,
           mode: state.playlistMode,
@@ -867,8 +990,14 @@
           bitrate: 320,
           embed_thumbnail: true,
           force_h264: false,
-        });
+          trim_enabled: false,
+        })) {
+          queued++;
+        }
       });
+      if (queued > 0) {
+        showToast(`Queued ${queued} video${queued > 1 ? "s" : ""} (runs in background)`);
+      }
     }
 
     function renderQueue() {
@@ -927,7 +1056,7 @@
         const leftTxt = document.createElement("span");
         leftTxt.textContent = job.status === "error" ? `Error: ${job.error || "Failed"}` : (job.stage || job.status);
         const rightTxt = document.createElement("span");
-        const parts = [`${job.percent || 0}%`];
+        const parts = [`${Math.round(job.percent || 0)}%`];
         if (job.speed) parts.push(job.speed);
         if (job.eta) parts.push(`ETA ${job.eta}`);
         rightTxt.textContent = parts.join(" · ");
@@ -938,74 +1067,78 @@
       });
     }
 
+    function renderHistoryItems(items) {
+      const card = $("historyCard");
+      const list = $("historyList");
+      if (!items.length) {
+        card.style.display = "none";
+        return;
+      }
+      card.style.display = "block";
+      list.innerHTML = "";
+
+      items.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "history-item";
+
+        const nameDiv = document.createElement("div");
+        nameDiv.className = "history-name";
+        const tag = document.createElement("strong");
+        tag.textContent = `[${(item.mode || "").toUpperCase()}] `;
+        const fname = document.createTextNode(`${item.filename} `);
+        const fsize = document.createElement("span");
+        fsize.style.color = "var(--muted)";
+        fsize.textContent = `(${formatBytes(item.filesize)})`;
+        nameDiv.append(tag, fname, fsize);
+
+        const actions = document.createElement("div");
+        actions.className = "history-actions";
+
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn-secondary btn-sm";
+        openBtn.textContent = "Open";
+        openBtn.onclick = () => bridge.openFile(item.job_id);
+
+        const shareBtn = document.createElement("button");
+        shareBtn.type = "button";
+        shareBtn.className = "btn-secondary btn-sm";
+        shareBtn.textContent = "Share";
+        shareBtn.onclick = () => bridge.shareFile(item.job_id);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-danger btn-sm";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = () => {
+          bridge.deleteFile(item.job_id);
+          loadHistory();
+        };
+
+        actions.append(openBtn, shareBtn, delBtn);
+        row.append(nameDiv, actions);
+        list.appendChild(row);
+      });
+    }
+
     function loadHistory() {
       if (!bridge) return;
       try {
-        const items = JSON.parse(bridge.getHistory());
-        const card = $("historyCard");
-        const list = $("historyList");
-        if (!items.length) {
-          card.style.display = "none";
-          return;
-        }
-        card.style.display = "block";
-        list.innerHTML = "";
-
-        items.forEach((item) => {
-          const row = document.createElement("div");
-          row.className = "history-item";
-
-          const nameDiv = document.createElement("div");
-          nameDiv.className = "history-name";
-          const tag = document.createElement("strong");
-          tag.textContent = `[${(item.mode || "").toUpperCase()}] `;
-          const fname = document.createTextNode(`${item.filename} `);
-          const fsize = document.createElement("span");
-          fsize.style.color = "var(--muted)";
-          fsize.textContent = `(${formatBytes(item.filesize)})`;
-          nameDiv.append(tag, fname, fsize);
-
-          const actions = document.createElement("div");
-          actions.className = "history-actions";
-
-          const openBtn = document.createElement("button");
-          openBtn.type = "button";
-          openBtn.className = "btn-secondary btn-sm";
-          openBtn.textContent = "Open";
-          openBtn.onclick = () => bridge.openFile(item.job_id);
-
-          const shareBtn = document.createElement("button");
-          shareBtn.type = "button";
-          shareBtn.className = "btn-secondary btn-sm";
-          shareBtn.textContent = "Share";
-          shareBtn.onclick = () => bridge.shareFile(item.job_id);
-
-          const delBtn = document.createElement("button");
-          delBtn.type = "button";
-          delBtn.className = "btn-danger btn-sm";
-          delBtn.textContent = "Delete";
-          delBtn.onclick = () => {
-            bridge.deleteFile(item.job_id);
-            loadHistory();
-          };
-
-          actions.append(openBtn, shareBtn, delBtn);
-          row.append(nameDiv, actions);
-          list.appendChild(row);
-        });
+        renderHistoryItems(JSON.parse(bridge.getHistory()));
       } catch (_) {}
     }
 
     /* ---------- Event Wiring ---------- */
-    $("pasteBtn").onclick = () => {
-      if (!bridge) return;
-      const txt = bridge.getClipboardText();
-      if (txt) {
-        $("urlInput").value = txt.trim();
-        inspectUrl();
-      } else {
-        showError("Clipboard is empty.");
+    $("trimEnabled").onchange = () => {
+      const on = $("trimEnabled").checked;
+      $("trimGrid").classList.toggle("open", on);
+      if (!on) {
+        $("startTime").value = "";
+        $("endTime").value = "";
       }
+    };
+    $("pasteBtn").onclick = () => {
+      if (bridge) bridge.requestClipboardPaste();
     };
     $("fetchBtn").onclick = inspectUrl;
     $("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") inspectUrl(); });
@@ -1015,6 +1148,9 @@
     $("plTabMp3").onclick = () => setPlaylistMode("mp3");
     $("convertBtn").onclick = startSingleConvert;
     $("queuePlaylistBtn").onclick = queueSelectedPlaylist;
+    $("clearDoneBtn").onclick = () => {
+      if (bridge) bridge.clearFinishedJobs();
+    };
     $("toggleAllPlaylistBtn").onclick = () => {
       const boxes = Array.from($("playlistList").querySelectorAll("input[type='checkbox']"));
       const allChecked = boxes.every((b) => b.checked);
@@ -1023,6 +1159,9 @@
 
     $("settingsBtn").onclick = () => {
       $("settingsSavedMsg").textContent = "";
+      if (bridge) {
+        try { applyHealth(JSON.parse(bridge.getHealth())); } catch (_) {}
+      }
       $("settingsModal").classList.add("open");
     };
     $("closeSettingsBtn").onclick = () => $("settingsModal").classList.remove("open");
@@ -1034,6 +1173,7 @@
       const saved = JSON.parse(bridge.saveSettings(JSON.stringify({
         intro_animation: $("setIntroAnim").checked,
         intro_sound: $("setIntroSound").checked,
+        auto_update_ytdlp: $("setAutoUpdate").checked,
       })));
       state.settings = saved;
       $("settingsSavedMsg").textContent = "Saved!";
@@ -1043,15 +1183,18 @@
       if (!bridge) return;
       $("updateYtDlpBtn").disabled = true;
       $("updateYtDlpBtn").textContent = "Updating...";
-      $("ytdlpUpdateStatus").textContent = "Checking latest yt-dlp release...";
-      bridge.updateYtDlp();
+      $("ytdlpUpdateStatus").textContent = "Downloading latest yt-dlp Nightly...";
+      bridge.updateYtDlp(true);
+    };
+    $("batteryBtn").onclick = () => {
+      if (bridge) bridge.requestBackgroundPermission();
     };
 
     window.addEventListener("DOMContentLoaded", () => {
       if (bridge) {
         try {
           applyHealth(JSON.parse(bridge.getHealth()));
-          bridge.waitForEngine();
+          window.__onJobsSync(JSON.parse(bridge.getJobs()));
         } catch (_) {}
       }
       playSplash(false);

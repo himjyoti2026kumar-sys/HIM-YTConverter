@@ -19,14 +19,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class ConversionEngine(
-    private val context: Context,
-    private val onJobUpdate: (JSONObject) -> Unit,
-    private val onActiveCountChanged: (Int) -> Unit
-) {
+class ConversionEngine(context: Context) {
+
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("him_yt_converter_prefs", Context.MODE_PRIVATE)
     private val worker = Executors.newSingleThreadExecutor()
@@ -34,6 +32,22 @@ class ConversionEngine(
     private val jobs = ConcurrentHashMap<String, JSONObject>()
     private val cancelledFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeCounter = AtomicInteger(0)
+    private val lastNotifUpdateMs = AtomicLong(0L)
+
+    @Volatile
+    private var jobUpdateListener: ((JSONObject) -> Unit)? = null
+
+    @Volatile
+    private var activeCountListener: ((Int) -> Unit)? = null
+
+    fun setListeners(
+        onJobUpdate: ((JSONObject) -> Unit)?,
+        onActiveCountChanged: ((Int) -> Unit)?
+    ) {
+        jobUpdateListener = onJobUpdate
+        activeCountListener = onActiveCountChanged
+        activeCountListener?.invoke(activeCounter.get())
+    }
 
     private val allowedHosts = setOf(
         "youtube.com",
@@ -47,16 +61,47 @@ class ConversionEngine(
     )
     private val validBitrates = setOf(64, 128, 192, 256, 320)
     private val ansiRegex = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
+    private val percentRegex = Regex("""\[download\]\s+(\d+(?:\.\d+)?)%""")
+    private val genericPercentRegex = Regex("""(\d+(?:\.\d+)?)%""")
     private val speedRegex = Regex("""at\s+([0-9.]+\s*[KMG]?i?B/s)""")
+    private val etaRegex = Regex("""ETA\s+([0-9:]+)""")
+    private val fragRegex = Regex("""\(frag\s+(\d+)/(\d+)\)""")
 
     private val workRoot: File
         get() = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "work").apply { mkdirs() }
 
     init {
-        // Clean stale temporary work folders on launch
         try {
             workRoot.listFiles()?.forEach { it.deleteRecursively() }
         } catch (_: Exception) {
+        }
+    }
+
+    /** Safe nullable string reader — fixes org.json returning literal "null" for JSON null! */
+    private fun JSONObject.optCleanString(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val v = optString(key, "").trim()
+        return if (v.isEmpty() || v.equals("null", ignoreCase = true)) null else v
+    }
+
+    fun getActiveCount(): Int = activeCounter.get()
+
+    fun getJobsArray(): JSONArray {
+        val list = jobs.values.map { obj ->
+            synchronized(obj) { JSONObject(obj.toString()) }
+        }.sortedByDescending { it.optDouble("created_at", 0.0) }
+        val arr = JSONArray()
+        list.take(30).forEach { arr.put(it) }
+        return arr
+    }
+
+    fun clearFinishedJobs() {
+        val toRemove = jobs.entries
+            .filter { it.value.optString("status") in setOf("done", "error", "cancelled") }
+            .map { it.key }
+        toRemove.forEach {
+            jobs.remove(it)
+            cancelledFlags.remove(it)
         }
     }
 
@@ -64,6 +109,7 @@ class ConversionEngine(
         return JSONObject().apply {
             put("intro_animation", prefs.getBoolean("intro_animation", true))
             put("intro_sound", prefs.getBoolean("intro_sound", true))
+            put("auto_update_ytdlp", prefs.getBoolean("auto_update_ytdlp", true))
         }
     }
 
@@ -76,8 +122,18 @@ class ConversionEngine(
         if (incoming.has("intro_sound")) {
             editor.putBoolean("intro_sound", incoming.optBoolean("intro_sound", true))
         }
+        if (incoming.has("auto_update_ytdlp")) {
+            editor.putBoolean("auto_update_ytdlp", incoming.optBoolean("auto_update_ytdlp", true))
+        }
         editor.apply()
         return getSettings()
+    }
+
+    fun shouldAutoUpdateYtDlp(): Boolean {
+        if (!prefs.getBoolean("auto_update_ytdlp", true)) return false
+        val lastCheck = prefs.getLong("last_ytdlp_update_ms", 0L)
+        val twelveHoursMs = 12L * 60L * 60L * 1000L
+        return (System.currentTimeMillis() - lastCheck) >= twelveHoursMs
     }
 
     fun getYtDlpVersion(): String {
@@ -88,20 +144,39 @@ class ConversionEngine(
         }
     }
 
-    fun updateYtDlp(): JSONObject {
-        return try {
-            val status = YoutubeDL.getInstance().updateYoutubeDL(appContext)
-            JSONObject().apply {
-                put("ok", true)
-                put("status", status?.name ?: "DONE")
-                put("version", getYtDlpVersion())
+    fun updateYtDlp(preferNightly: Boolean = true): JSONObject {
+        val channels = if (preferNightly) {
+            listOf(
+                "NIGHTLY" to YoutubeDL.UpdateChannel.NIGHTLY,
+                "STABLE" to YoutubeDL.UpdateChannel.STABLE
+            )
+        } else {
+            listOf(
+                "STABLE" to YoutubeDL.UpdateChannel.STABLE,
+                "NIGHTLY" to YoutubeDL.UpdateChannel.NIGHTLY
+            )
+        }
+
+        var lastErr = "Update failed"
+        for ((channelName, channel) in channels) {
+            try {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, channel)
+                prefs.edit().putLong("last_ytdlp_update_ms", System.currentTimeMillis()).apply()
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("channel", channelName)
+                    put("status", status?.name ?: "DONE")
+                    put("version", getYtDlpVersion())
+                }
+            } catch (e: Exception) {
+                lastErr = stripAnsi(e.message ?: e.toString())
+                Log.w(TAG, "yt-dlp update on $channelName failed: $lastErr")
             }
-        } catch (e: Exception) {
-            JSONObject().apply {
-                put("ok", false)
-                put("error", stripAnsi(e.message ?: e.toString()))
-                put("version", getYtDlpVersion())
-            }
+        }
+        return JSONObject().apply {
+            put("ok", false)
+            put("error", lastErr)
+            put("version", getYtDlpVersion())
         }
     }
 
@@ -151,6 +226,7 @@ class ConversionEngine(
             addOption("--socket-timeout", "20")
             if (isPlaylistUrl(url)) {
                 addOption("--flat-playlist")
+                addOption("--ignore-errors")
                 addOption("--playlist-end", "50")
             } else {
                 addOption("--no-playlist")
@@ -177,8 +253,8 @@ class ConversionEngine(
         val entries = JSONArray()
         for (i in 0 until rawEntries.length()) {
             val item = rawEntries.optJSONObject(i) ?: continue
-            val vid = item.optString("id", "")
-            var vurl = item.optString("url", "")
+            val vid = item.optCleanString("id") ?: ""
+            var vurl = item.optCleanString("url") ?: ""
             if (vurl.isBlank() && vid.isNotBlank()) {
                 vurl = "https://www.youtube.com/watch?v=$vid"
             } else if (vurl.isNotBlank() && !vurl.startsWith("http")) {
@@ -188,14 +264,14 @@ class ConversionEngine(
             entries.put(JSONObject().apply {
                 put("id", vid)
                 put("url", vurl)
-                put("title", item.optString("title", "Untitled Video").ifBlank { "Untitled Video" })
+                put("title", item.optCleanString("title") ?: "Untitled Video")
                 put("duration_str", formatDuration(item.optLong("duration", 0L)))
             })
         }
         return JSONObject().apply {
             put("type", "playlist")
-            put("title", info.optString("title", "YouTube Playlist").ifBlank { "YouTube Playlist" })
-            put("channel", info.optString("uploader", info.optString("channel", "Playlist")))
+            put("title", info.optCleanString("title") ?: "YouTube Playlist")
+            put("channel", info.optCleanString("uploader") ?: info.optCleanString("channel") ?: "Playlist")
             put("count", entries.length())
             put("entries", entries)
         }
@@ -204,20 +280,19 @@ class ConversionEngine(
     private fun buildVideoResult(info: JSONObject, fallbackUrl: String): JSONObject {
         val formats = info.optJSONArray("formats") ?: JSONArray()
 
-        // Find best audio size estimate for adaptive streams
         var bestAudioRank = -1.0
         var bestAudioSize = 0L
         val buckets = LinkedHashMap<Pair<Int, Int>, MutableList<JSONObject>>()
 
         for (i in 0 until formats.length()) {
             val f = formats.optJSONObject(i) ?: continue
-            val vcodec = f.optString("vcodec", "none")
-            val acodec = f.optString("acodec", "none")
-            val ext = f.optString("ext", "")
+            val vcodec = f.optCleanString("vcodec") ?: "none"
+            val acodec = f.optCleanString("acodec") ?: "none"
+            val ext = f.optCleanString("ext") ?: ""
             val fsize = f.optLong("filesize", 0L).takeIf { it > 0L }
                 ?: f.optLong("filesize_approx", 0L)
 
-            if ((vcodec == "none" || vcodec.isBlank()) && acodec != "none" && acodec.isNotBlank()) {
+            if (vcodec == "none" && acodec != "none") {
                 val abr = f.optDouble("abr", 0.0)
                 val rank = (if (ext == "m4a") 10000.0 else 0.0) + abr
                 if (rank > bestAudioRank) {
@@ -228,7 +303,7 @@ class ConversionEngine(
             }
 
             val height = f.optInt("height", 0)
-            if (height <= 0 || vcodec == "none" || vcodec.isBlank()) continue
+            if (height <= 0 || vcodec == "none") continue
             val rawFps = f.optDouble("fps", 30.0).roundToInt()
             val fpsTier = if (rawFps >= 50) rawFps else 30
             buckets.getOrPut(Pair(height, fpsTier)) { mutableListOf() }.add(f)
@@ -243,12 +318,12 @@ class ConversionEngine(
             val (height, fpsTier) = key
             val candidates = buckets[key] ?: continue
             val best = candidates.maxWithOrNull(
-                compareBy<JSONObject> { codecRank(it.optString("vcodec", ""), it.optString("ext", "")) }
+                compareBy<JSONObject> { codecRank(it.optCleanString("vcodec") ?: "", it.optCleanString("ext") ?: "") }
                     .thenBy { it.optDouble("tbr", 0.0) }
             ) ?: continue
 
-            val acodec = best.optString("acodec", "none")
-            val hasAudio = acodec.isNotBlank() && acodec != "none"
+            val acodec = best.optCleanString("acodec") ?: "none"
+            val hasAudio = acodec != "none"
             val vSize = best.optLong("filesize", 0L).takeIf { it > 0L }
                 ?: best.optLong("filesize_approx", 0L)
             val estSize = if (vSize > 0L) {
@@ -258,11 +333,11 @@ class ConversionEngine(
             }
 
             resolutions.put(JSONObject().apply {
-                put("format_id", best.optString("format_id", "best"))
+                put("format_id", best.optCleanString("format_id") ?: "best")
                 put("height", height)
                 put("fps", fpsTier)
                 put("label", resolutionLabel(height, fpsTier))
-                put("codec", shortCodec(best.optString("vcodec", "")))
+                put("codec", shortCodec(best.optCleanString("vcodec") ?: ""))
                 put("has_audio", hasAudio)
                 if (estSize > 0L) put("est_size_bytes", estSize) else put("est_size_bytes", JSONObject.NULL)
             })
@@ -274,14 +349,14 @@ class ConversionEngine(
 
         return JSONObject().apply {
             put("type", "video")
-            put("id", info.optString("id", ""))
-            put("url", info.optString("webpage_url", fallbackUrl).ifBlank { fallbackUrl })
-            put("title", info.optString("title", "Untitled Video").ifBlank { "Untitled Video" })
-            put("channel", info.optString("uploader", info.optString("channel", "Unknown Channel")).ifBlank { "Unknown Channel" })
+            put("id", info.optCleanString("id") ?: "")
+            put("url", info.optCleanString("webpage_url") ?: fallbackUrl)
+            put("title", info.optCleanString("title") ?: "Untitled Video")
+            put("channel", info.optCleanString("uploader") ?: info.optCleanString("channel") ?: "Unknown Channel")
             put("duration", info.optLong("duration", 0L))
             put("duration_str", formatDuration(info.optLong("duration", 0L)))
             put("view_count", info.optLong("view_count", 0L))
-            put("thumbnail", info.optString("thumbnail", ""))
+            put("thumbnail", info.optCleanString("thumbnail") ?: "")
             put("resolutions", resolutions)
             put("mp3_bitrates", bitrates)
         }
@@ -289,11 +364,11 @@ class ConversionEngine(
 
     fun enqueueConversion(payloadJson: String): JSONObject {
         val req = JSONObject(payloadJson)
-        val url = req.optString("url", "").trim()
+        val url = req.optCleanString("url") ?: ""
         if (!isYouTubeUrl(url)) {
             throw IllegalArgumentException("Only valid YouTube URLs are supported.")
         }
-        val mode = req.optString("mode", "mp4").lowercase()
+        val mode = (req.optCleanString("mode") ?: "mp4").lowercase()
         if (mode != "mp4" && mode != "mp3") {
             throw IllegalArgumentException("Only MP4 and MP3 formats are supported.")
         }
@@ -302,8 +377,10 @@ class ConversionEngine(
             throw IllegalArgumentException("Choose a valid MP3 bitrate (64–320 kbps).")
         }
 
-        val startTime = req.optString("start_time", "").trim().ifBlank { null }
-        val endTime = req.optString("end_time", "").trim().ifBlank { null }
+        // Trim is strictly OPTIONAL: default = complete YouTube video/audio length!
+        val trimEnabled = req.optBoolean("trim_enabled", false)
+        val startTime = if (trimEnabled) req.optCleanString("start_time") else null
+        val endTime = if (trimEnabled) req.optCleanString("end_time") else null
         val startSec = parseTimestamp(startTime)
         val endSec = parseTimestamp(endTime)
         if (startSec != null && endSec != null && endSec <= startSec) {
@@ -311,7 +388,8 @@ class ConversionEngine(
         }
 
         val jobId = UUID.randomUUID().toString().replace("-", "").take(12)
-        val title = req.optString("title", url).ifBlank { url }
+        val title = req.optCleanString("title") ?: url
+        val formatId = req.optCleanString("format_id") ?: "best"
         val jobObj = JSONObject().apply {
             put("job_id", jobId)
             put("url", url)
@@ -333,7 +411,14 @@ class ConversionEngine(
         emitUpdate(jobId)
 
         val count = activeCounter.incrementAndGet()
-        onActiveCountChanged(count)
+        activeCountListener?.invoke(count)
+        DownloadForegroundService.startOrUpdate(
+            appContext,
+            title = title,
+            stage = "Starting download...",
+            percent = 0,
+            activeCount = count
+        )
 
         worker.execute {
             try {
@@ -341,7 +426,7 @@ class ConversionEngine(
                     jobId = jobId,
                     url = url,
                     mode = mode,
-                    formatId = req.optString("format_id", "best").ifBlank { "best" },
+                    formatId = formatId,
                     hasAudio = req.optBoolean("has_audio", false),
                     bitrate = bitrate,
                     embedThumbnail = req.optBoolean("embed_thumbnail", true),
@@ -352,7 +437,10 @@ class ConversionEngine(
                 )
             } finally {
                 val remaining = activeCounter.decrementAndGet().coerceAtLeast(0)
-                onActiveCountChanged(remaining)
+                activeCountListener?.invoke(remaining)
+                if (remaining == 0) {
+                    DownloadForegroundService.stop(appContext)
+                }
             }
         }
 
@@ -405,12 +493,19 @@ class ConversionEngine(
         }
 
         val jobTempDir = File(workRoot, jobId).apply { mkdirs() }
+        val expectsTwoStreams = (mode == "mp4" && !hasAudio)
+        val streamIndex = AtomicInteger(0)
+        val lastUiPushMs = AtomicLong(0L)
+        val maxObservedPct = AtomicInteger(0)
 
         fun buildRequest(allowThumbEmbed: Boolean): YoutubeDLRequest {
             return YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-mtime")
                 addOption("--restrict-filenames")
+                // CRITICAL: --newline + --progress ensure real-time line-by-line progress (fixes 1% -> 98% jump!)
+                addOption("--newline")
+                addOption("--progress")
                 addOption("--retries", "3")
                 addOption("--fragment-retries", "3")
                 addOption("--socket-timeout", "25")
@@ -454,26 +549,98 @@ class ConversionEngine(
         val callback: (Float, Long, String) -> Unit = { progress, etaInSeconds, line ->
             if (!cancelFlag.get()) {
                 val cleanLine = stripAnsi(line)
-                val speed = speedRegex.find(cleanLine)?.groupValues?.getOrNull(1) ?: ""
+
+                // Track when yt-dlp moves from video stream -> audio stream
+                if (cleanLine.startsWith("[download] Destination:")) {
+                    streamIndex.incrementAndGet()
+                }
+
                 val isPostProc = cleanLine.startsWith("[ExtractAudio]") ||
                     cleanLine.startsWith("[Merger]") ||
                     cleanLine.startsWith("[EmbedThumbnail]") ||
                     cleanLine.startsWith("[VideoConvertor]") ||
-                    cleanLine.startsWith("[Metadata]")
+                    cleanLine.startsWith("[Metadata]") ||
+                    cleanLine.startsWith("[Fixup")
 
-                updateJob(jobId) {
-                    if (isPostProc) {
+                val now = System.currentTimeMillis()
+                if (isPostProc) {
+                    val ppStage = when {
+                        cleanLine.startsWith("[Merger]") -> "Merging video & audio..."
+                        cleanLine.startsWith("[ExtractAudio]") -> "Converting audio to MP3..."
+                        cleanLine.startsWith("[EmbedThumbnail]") -> "Embedding cover art..."
+                        cleanLine.startsWith("[VideoConvertor]") -> "Re-encoding H.264/AAC..."
+                        else -> "Finalizing file..."
+                    }
+                    updateJob(jobId) {
                         put("status", "converting")
-                        put("stage", "Converting & finalizing...")
-                        put("percent", 98.0)
+                        put("stage", ppStage)
+                        put("percent", 96.0)
                         put("speed", "")
                         put("eta", "")
-                    } else if (progress >= 0f) {
-                        put("status", "downloading")
-                        put("stage", "Downloading streams...")
-                        put("percent", min(progress.toDouble(), 99.0).let { (it * 10.0).roundToInt() / 10.0 })
-                        put("speed", speed)
-                        put("eta", if (etaInSeconds > 0) formatDuration(etaInSeconds) else "")
+                    }
+                    DownloadForegroundService.startOrUpdate(
+                        appContext, fallbackTitle, ppStage, 96, activeCounter.get()
+                    )
+                } else {
+                    // Parse raw percentage from callback OR directly from yt-dlp output line
+                    var rawPct: Double? = when {
+                        progress >= 0f -> progress.toDouble()
+                        else -> {
+                            percentRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                                ?: genericPercentRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                                ?: fragRegex.find(cleanLine)?.let { m ->
+                                    val cur = m.groupValues[1].toDoubleOrNull()
+                                    val tot = m.groupValues[2].toDoubleOrNull()
+                                    if (cur != null && tot != null && tot > 0.0) (cur / tot) * 100.0 else null
+                                }
+                        }
+                    }
+
+                    if (rawPct != null) {
+                        rawPct = rawPct.coerceIn(0.0, 100.0)
+                        // Map dual-stream MP4 cleanly: stream 1 (video) = 0..78%, stream 2 (audio) = 78..94%
+                        val mappedPct = if (expectsTwoStreams) {
+                            val idx = streamIndex.get().coerceAtLeast(1)
+                            if (idx <= 1) rawPct * 0.78 else 78.0 + (rawPct * 0.16)
+                        } else {
+                            rawPct * 0.94
+                        }
+                        val rounded = ((mappedPct * 10.0).roundToInt() / 10.0).coerceIn(1.0, 95.0)
+                        val stageLabel = if (expectsTwoStreams) {
+                            if (streamIndex.get() <= 1) "Downloading video..." else "Downloading audio..."
+                        } else {
+                            if (mode == "mp3") "Downloading audio..." else "Downloading video..."
+                        }
+
+                        val speed = speedRegex.find(cleanLine)?.groupValues?.getOrNull(1) ?: ""
+                        val etaStr = when {
+                            etaInSeconds > 0 -> formatDuration(etaInSeconds)
+                            else -> etaRegex.find(cleanLine)?.groupValues?.getOrNull(1) ?: ""
+                        }
+
+                        val intPct = rounded.roundToInt()
+                        val shouldEmit = (now - lastUiPushMs.get() >= 180L) || (intPct != maxObservedPct.get())
+                        if (shouldEmit) {
+                            lastUiPushMs.set(now)
+                            maxObservedPct.set(intPct)
+                            updateJob(jobId) {
+                                put("status", "downloading")
+                                put("stage", stageLabel)
+                                put("percent", rounded)
+                                if (speed.isNotBlank()) put("speed", speed)
+                                if (etaStr.isNotBlank()) put("eta", etaStr)
+                            }
+                            if (now - lastNotifUpdateMs.get() >= 700L) {
+                                lastNotifUpdateMs.set(now)
+                                val notifText = buildString {
+                                    append("$stageLabel $intPct%")
+                                    if (speed.isNotBlank()) append(" · $speed")
+                                }
+                                DownloadForegroundService.startOrUpdate(
+                                    appContext, fallbackTitle, notifText, intPct, activeCounter.get()
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -482,7 +649,7 @@ class ConversionEngine(
         try {
             updateJob(jobId) {
                 put("status", "downloading")
-                put("stage", "Starting download...")
+                put("stage", "Connecting to YouTube...")
                 put("percent", 1.0)
             }
 
@@ -490,10 +657,10 @@ class ConversionEngine(
                 YoutubeDL.getInstance().execute(buildRequest(embedThumbnail), jobId, callback)
             } catch (firstErr: Exception) {
                 if (cancelFlag.get()) throw firstErr
-                // Graceful retry if MP3 cover-art embedding fails on unusual thumbnails
                 if (mode == "mp3" && embedThumbnail) {
                     Log.w(TAG, "MP3 embed-thumbnail failed, retrying without cover art: ${firstErr.message}")
                     jobTempDir.listFiles()?.forEach { it.delete() }
+                    streamIndex.set(0)
                     updateJob(jobId) {
                         put("stage", "Retrying MP3 without thumbnail...")
                     }
@@ -521,7 +688,7 @@ class ConversionEngine(
 
             updateJob(jobId) {
                 put("status", "converting")
-                put("stage", "Saving to Downloads/YTConverter...")
+                put("stage", "Saving to YTConverter...")
                 put("percent", 99.0)
             }
 
@@ -536,7 +703,7 @@ class ConversionEngine(
             val finishedAt = System.currentTimeMillis() / 1000.0
             updateJob(jobId) {
                 put("status", "done")
-                put("stage", "Saved to Downloads/YTConverter")
+                put("stage", "Saved to YTConverter")
                 put("percent", 100.0)
                 put("speed", "")
                 put("eta", "")
@@ -549,6 +716,7 @@ class ConversionEngine(
             }
 
             jobs[jobId]?.let { appendHistory(it) }
+            DownloadForegroundService.showCompletedNotification(appContext, published.displayName, true)
         } catch (e: Exception) {
             jobTempDir.deleteRecursively()
             if (cancelFlag.get()) {
@@ -568,6 +736,7 @@ class ConversionEngine(
                     put("speed", "")
                     put("eta", "")
                 }
+                DownloadForegroundService.showCompletedNotification(appContext, fallbackTitle, false)
             }
         }
     }
@@ -603,7 +772,6 @@ class ConversionEngine(
                 }
                 resolver.update(uri, doneValues, null, null)
 
-                // Query actual display name (MediaStore auto-deduplicates if filename exists)
                 var actualName = desiredName
                 resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
                     if (c.moveToFirst()) {
@@ -691,7 +859,9 @@ class ConversionEngine(
     @Synchronized
     fun findHistoryEntry(jobId: String): JSONObject? {
         val active = jobs[jobId]
-        if (active != null && active.optString("uri").isNotBlank()) return active
+        if (active != null && (active.optCleanString("uri") != null || active.optCleanString("file_path") != null)) {
+            return active
+        }
         val arr = getHistoryArray()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -717,8 +887,8 @@ class ConversionEngine(
         jobs.remove(jobId)
 
         if (target != null) {
-            val uriStr = target.optString("uri", "")
-            val filePath = target.optString("file_path", "")
+            val uriStr = target.optCleanString("uri") ?: ""
+            val filePath = target.optCleanString("file_path") ?: ""
             try {
                 if (uriStr.startsWith("content://")) {
                     appContext.contentResolver.delete(Uri.parse(uriStr), null, null)
@@ -732,8 +902,8 @@ class ConversionEngine(
     }
 
     private fun isEntryAccessible(obj: JSONObject): Boolean {
-        val uriStr = obj.optString("uri", "")
-        val filePath = obj.optString("file_path", "")
+        val uriStr = obj.optCleanString("uri") ?: ""
+        val filePath = obj.optCleanString("file_path") ?: ""
         return try {
             when {
                 uriStr.startsWith("content://") -> {
@@ -763,7 +933,7 @@ class ConversionEngine(
     private fun emitUpdate(jobId: String) {
         val obj = jobs[jobId] ?: return
         val snapshot = synchronized(obj) { JSONObject(obj.toString()) }
-        onJobUpdate(snapshot)
+        jobUpdateListener?.invoke(snapshot)
     }
 
     private fun stripAnsi(text: String?): String {
@@ -780,18 +950,29 @@ class ConversionEngine(
         return cleaned.ifBlank { "YTConverter_Download" }
     }
 
+    /** Accepts seconds ("90"), MM:SS ("01:30"), HH:MM:SS ("1:02:03"), or dot-separated ("01.30" / "00.01.30") */
     private fun parseTimestamp(raw: String?): Double? {
         if (raw.isNullOrBlank()) return null
-        val s = raw.trim()
-        if (Regex("""^\d+(\.\d+)?$""").matches(s)) {
-            return s.toDouble()
+        val normalized = raw.trim().replace(" ", "")
+        if (normalized.isEmpty() || normalized.equals("null", ignoreCase = true)) return null
+
+        // Allow both colons and dots (e.g. 01.30 or 00.01.30 or 01:30)
+        if (Regex("""^\d+$""").matches(normalized)) {
+            return normalized.toDouble()
         }
-        val parts = s.split(":")
+        val parts = if (normalized.contains(":")) {
+            normalized.split(":")
+        } else if (normalized.contains(".")) {
+            normalized.split(".")
+        } else {
+            throw IllegalArgumentException("Use MM:SS or HH:MM:SS (e.g. 01:30).")
+        }
+
         if (parts.size !in 2..3) {
-            throw IllegalArgumentException("Use MM:SS or HH:MM:SS format for trim timestamps.")
+            throw IllegalArgumentException("Use MM:SS or HH:MM:SS (e.g. 01:30).")
         }
         val nums = parts.map {
-            it.toDoubleOrNull() ?: throw IllegalArgumentException("Trim timestamps must be numeric (e.g. 00:30).")
+            it.toDoubleOrNull() ?: throw IllegalArgumentException("Trim timestamps must be numbers (e.g. 01:30).")
         }
         if (nums.any { it < 0.0 }) throw IllegalArgumentException("Trim timestamps cannot be negative.")
         return if (nums.size == 2) nums[0] * 60.0 + nums[1] else nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]

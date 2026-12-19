@@ -1,5 +1,3 @@
-import java.io.File
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +11,8 @@ android {
         applicationId = "com.himproduction.ytconverter"
         minSdk = 24
         targetSdk = 34
-        versionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 200
-        versionName = (project.findProperty("versionName")?.toString()) ?: "2.0.0"
+        versionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 210
+        versionName = (project.findProperty("versionName")?.toString()) ?: "2.1.0"
     }
 
     signingConfigs {
@@ -60,7 +58,6 @@ android {
 
     packaging {
         jniLibs {
-            // REQUIRED by youtubedl-android so embedded Python & FFmpeg binaries extract cleanly
             useLegacyPackaging = true
         }
     }
